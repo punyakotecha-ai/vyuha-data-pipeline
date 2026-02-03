@@ -1,0 +1,10 @@
+FastAPI
+uvicorn
+pydantic
+requests
+beautifulsoup4
+feedparser
+docling
+numpy
+scikit-learn
+faiss-cpu

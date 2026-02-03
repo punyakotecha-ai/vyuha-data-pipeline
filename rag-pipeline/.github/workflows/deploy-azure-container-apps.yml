@@ -1,0 +1,157 @@
+name: Deploy to Azure Container Apps
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-to-azure:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy to Azure Container Apps
+        uses: azure/container-apps-deploy-action@v1
+        with:
+          acrName: ${{ secrets.AZURE_REGISTRY_NAME }}
+          acrUsername: ${{ secrets.AZURE_REGISTRY_USERNAME }}
+          acrPassword: ${{ secrets.AZURE_REGISTRY_PASSWORD }}
+          containerAppName: rag-pipeline-app
+          resourceGroup: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          imageToDeploy: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main
+          containerAppEnvironment: rag-pipeline-env
+          runtimeStack: python
+          targetPort: 8000
+          environmentVariables: |
+            REDIS_URL="${{ secrets.REDIS_URL }}"
+            QDRANT_URL="${{ secrets.QDRANT_URL }}"
+            API_KEY="${{ secrets.API_KEY }}"
+
+      - name: Deploy Supporting Services
+        shell: bash
+        run: |
+          # Deploy Redis Cache using Azure Cache for Redis
+          az redis create \
+            --name "rag-pipeline-redis-${{ github.run_number }}" \
+            --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} \
+            --location ${{ secrets.AZURE_REGION }} \
+            --sku Basic \
+            --vm-size c0 \
+            --enable-non-ssl-port false || echo "Redis may already exist"
+
+          # Deploy Qdrant using Container Apps or ACI
+          az containerapp create \
+            --name rag-pipeline-qdrant \
+            --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} \
+            --environment rag-pipeline-env \
+            --image qdrant/qdrant:latest \
+            --target-port 6333 \
+            --cpu 0.5 \
+            --memory 1 \
+            --ingress external \
+            --environment-variables QDRANT_API_KEY="${{ secrets.QDRANT_API_KEY }}" \
+            || echo "Qdrant container app may already exist"
+
+      - name: Logout from Azure
+        run: az logout
+
+  test-deployment:
+    needs: deploy-to-azure
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Wait for deployment
+        run: sleep 30
+
+      - name: Test API Health
+        run: |
+          RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" ${{ secrets.DEPLOYMENT_URL }}/health)
+          if [ $RESPONSE -eq 200 ]; then
+            echo "✅ API is healthy"
+          else
+            echo "❌ API health check failed with status $RESPONSE"
+            exit 1
+          fi
+
+      - name: Test API Endpoint
+        run: |
+          curl -f -s ${{ secrets.DEPLOYMENT_URL }}/ | jq .
+          echo "✅ API is responding"
+
+  notify:
+    needs: [build-and-push, deploy-to-azure]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Send deployment notification
+        uses: 8398a7/action-slack@v3
+        if: ${{ secrets.SLACK_WEBHOOK_URL }}
+        with:
+          status: ${{ job.status }}
+          text: "RAG Pipeline deployment to Azure Container Apps"
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          fields: |
+            repo,message,commit,author
+            action,eventName,ref,workflow

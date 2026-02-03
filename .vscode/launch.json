@@ -1,0 +1,16 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Python: Debug Current File (workspace PYTHONPATH)",
+      "type": "python",
+      "request": "launch",
+      "program": "${file}",
+      "cwd": "${workspaceFolder}/rag-pipeline",
+      "console": "integratedTerminal",
+      "env": {
+        "PYTHONPATH": "rag-pipeline/src"
+      }
+    }
+  ]
+}
